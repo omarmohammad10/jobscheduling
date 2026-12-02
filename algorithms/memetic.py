@@ -1,276 +1,235 @@
 import random
 import time
-import json
-import os
 
-"""
-ملف تنفيذ خوارزمية ميميتك (Memetic Algorithm) لجدولة المهام (Job Shop Scheduling).
-تجمع هذه الخوارزمية بين البحث العالمي للخوارزمية الجينية والبحث المحلي لتحسين جودة الحلول.
-"""
 
-# ---------------------------------------------------------
-# وظائف الجدولة والفك (Scheduling & Decoding)
-# ---------------------------------------------------------
+def normalize_jobs(problem):
+    jobs = problem["jobs"]
+    if isinstance(jobs, dict):
+        jobs = [jobs[k] for k in sorted(jobs.keys())]
+    return [[(int(op[0]), int(op[1])) for op in job] for job in jobs]
 
-def decode_schedule(chromosome, problem):
-    """
-    تحويل الكروموسوم (ترتيب العمليات) إلى جدول زمني حقيقي.
-    
-    المعاملات:
-    - chromosome: قائمة تمثل ترتيب الوظائف.
-    - problem: قاموس يحتوي على تفاصيل المشكلة (الوظائف، الماكينات، المدد).
-    
-    يعتمد هذا التمثيل على "Permutation with repetitions" حيث يظهر رقم الوظيفة
-    بعددد عملياتها، والظهور رقم n للوظيفة يمثل العملية رقم n لها.
-    """
-    num_jobs = len(problem["jobs"])
-    job_ops_count = [0] * num_jobs
-    job_next_free_time = [0] * num_jobs
-    
-    # تحديد عدد الماكينات المتاحة
-    max_m = 0
-    for job in problem["jobs"]:
-        for op in job:
-            max_m = max(max_m, op[0])
-    machine_next_free_time = [0] * (max_m + 1)
-    
+
+def count_machines(jobs):
+    return 1 + max(m for job in jobs for m, _ in job)
+
+
+def decode_schedule(chromosome, jobs, num_machines):
+    job_next_op = [0] * len(jobs)
+    job_free = [0] * len(jobs)
+    machine_free = [0] * num_machines
     schedule = []
-    
+
     for job_id in chromosome:
-        op_idx = job_ops_count[job_id]
-        if op_idx >= len(problem["jobs"][job_id]):
-            continue
-            
-        machine_id, duration = problem["jobs"][job_id][op_idx]
-        
-        # وقت البدء هو أقصى وقت تكون فيه الماكينة والوظيفة جاهزتين
-        start_time = max(job_next_free_time[job_id], machine_next_free_time[machine_id])
-        end_time = start_time + duration
-        
+        machine, duration = jobs[job_id][job_next_op[job_id]]
+        start = max(job_free[job_id], machine_free[machine])
+        end = start + duration
         schedule.append({
             "job": job_id,
-            "machine": machine_id,
-            "start": start_time,
-            "end": end_time
+            "op": job_next_op[job_id],
+            "machine": machine,
+            "start": start,
+            "end": end,
         })
-        
-        # تحديث أوقات التوفر للوظيفة والماكينة
-        job_next_free_time[job_id] = end_time
-        machine_next_free_time[machine_id] = end_time
-        job_ops_count[job_id] += 1
-        
-    return schedule
+        job_free[job_id] = machine_free[machine] = end
+        job_next_op[job_id] += 1
 
-def calculate_makespan(schedule):
-    """
-    حساب زمن الإنجاز الكلي (Makespan) وهو وقت انتهاء آخر عملية.
-    """
-    if not schedule:
-        return float('inf')
-    return max(op["end"] for op in schedule)
+    makespan = max(job_free) if schedule else float("inf")
+    return schedule, makespan
 
-# ---------------------------------------------------------
-# مكونات الخوارزمية الجينية (GA Components)
-# ---------------------------------------------------------
 
-def initialize_population(problem, population_size):
-    """
-    إنشاء عشيرة أولية عشوائية.
-    """
-    jobs = problem["jobs"]
-    base_chromosome = []
-    for job_id, operations in enumerate(jobs):
-        for _ in operations:
-            base_chromosome.append(job_id)
-            
+def validate_schedule(schedule, jobs):
+    expected = sum(len(j) for j in jobs)
+    if len(schedule) != expected:
+        return False
+
+    by_job = {}
+    by_machine = {}
+    for item in schedule:
+        by_job.setdefault(item["job"], []).append(item)
+        by_machine.setdefault(item["machine"], []).append(item)
+
+    for job_id, ops in by_job.items():
+        ops.sort(key=lambda x: x["op"])
+        if len(ops) != len(jobs[job_id]):
+            return False
+        prev_end = 0
+        for k, item in enumerate(ops):
+            machine, duration = jobs[job_id][k]
+            if item["machine"] != machine or item["end"] - item["start"] != duration:
+                return False
+            if item["start"] < prev_end:
+                return False
+            prev_end = item["end"]
+
+    for ops in by_machine.values():
+        ops.sort(key=lambda x: x["start"])
+        for a, b in zip(ops, ops[1:]):
+            if b["start"] < a["end"]:
+                return False
+    return True
+
+
+class Evaluator:
+
+    def __init__(self, jobs, num_machines):
+        self.jobs = jobs
+        self.num_machines = num_machines
+        self.cache = {}
+        self.evaluations = 0
+
+    def makespan(self, chromosome):
+        key = tuple(chromosome)
+        if key not in self.cache:
+            self.evaluations += 1
+            self.cache[key] = decode_schedule(chromosome, self.jobs, self.num_machines)[1]
+        return self.cache[key]
+
+
+def initialize_population(jobs, population_size):
+    base = [job_id for job_id, ops in enumerate(jobs) for _ in ops]
     population = []
     for _ in range(population_size):
-        chromosome = base_chromosome.copy()
-        random.shuffle(chromosome)
-        population.append(chromosome)
+        chrom = base.copy()
+        random.shuffle(chrom)
+        population.append(chrom)
     return population
 
-def fitness(chromosome, problem):
-    """
-    حساب اللياقة البدنية للفرد (مقلوب الـ Makespan).
-    """
-    schedule = decode_schedule(chromosome, problem)
-    makespan = calculate_makespan(schedule)
-    return 1 / (1 + makespan)
 
-def selection(population, problem):
-    """
-    اختيار فرد باستخدام نظام البطولة (Tournament Selection).
-    """
-    candidates = random.sample(population, 3)
-    winner = max(
-        candidates,
-        key=lambda chromosome: fitness(chromosome, problem)
-    )
-    return winner
+def tournament_selection(population, makespans, k=3):
+    idxs = random.sample(range(len(population)), min(k, len(population)))
+    winner = min(idxs, key=lambda i: makespans[i])
+    return population[winner]
 
-def crossover(parent1, parent2):
-    """
-    التهجين بنقطتين (Two-Point Crossover) مع الحفاظ على صلاحية الكروموسوم.
-    """
-    size = len(parent1)
-    start, end = sorted(random.sample(range(size), 2))
-    
-    child = [None] * size
-    child[start:end + 1] = parent1[start:end + 1]
-    
-    counts = {}
-    for job in parent1:
-        counts[job] = counts.get(job, 0) + 1
-    
-    for job in child[start:end + 1]:
-        counts[job] -= 1
-        
-    p2_idx = 0
-    for i in range(size):
-        if child[i] is None:
-            while p2_idx < size:
-                job = parent2[p2_idx]
-                if counts[job] > 0:
-                    child[i] = job
-                    counts[job] -= 1
-                    p2_idx += 1
-                    break
-                p2_idx += 1
+
+def pox_crossover(parent1, parent2, num_jobs):
+    if num_jobs < 2:
+        return parent1.copy()
+    subset_size = random.randint(1, num_jobs - 1)
+    subset = set(random.sample(range(num_jobs), subset_size))
+
+    child = [g if g in subset else None for g in parent1]
+    rest = iter(g for g in parent2 if g not in subset)
+    for i, g in enumerate(child):
+        if g is None:
+            child[i] = next(rest)
     return child
 
-def mutation(chromosome, mutation_rate=0.15):
-    """
-    طفرة التبديل (Swap Mutation) لضمان التنوع الجيني.
-    """
-    new_chromosome = chromosome.copy()
+
+def mutation(chromosome, mutation_rate):
+    chrom = chromosome.copy()
     if random.random() < mutation_rate:
-        i, j = random.sample(range(len(new_chromosome)), 2)
-        new_chromosome[i], new_chromosome[j] = new_chromosome[j], new_chromosome[i]
-    return new_chromosome
+        i, j = random.sample(range(len(chrom)), 2)
+        gene = chrom.pop(i)
+        chrom.insert(j, gene)
+    return chrom
 
-# ---------------------------------------------------------
-# البحث المحلي (Local Search - The Memetic Part)
-# ---------------------------------------------------------
 
-def local_search(chromosome, problem, iterations=15):
-    """
-    تحسين الفرد محلياً باستخدام خوارزمية تسلق الجبال (Hill Climbing).
-    
-    تعمل هذه الوظيفة على استكشاف الجوار المباشر للفرد الحالي ومحاولة
-    تحسين الـ Makespan من خلال تبديلات بسيطة وهادفة.
-    """
-    current_best = chromosome.copy()
-    current_makespan = calculate_makespan(decode_schedule(current_best, problem))
-    
+def local_search(chromosome, evaluator, iterations=20):
+    best = chromosome.copy()
+    best_ms = evaluator.makespan(best)
+    n = len(best)
+    if n < 2:
+        return best
+
     for _ in range(iterations):
-        # تجربة تبديل عشوائي لعمليتين
-        idx1, idx2 = random.sample(range(len(current_best)), 2)
-        candidate = current_best.copy()
-        candidate[idx1], candidate[idx2] = candidate[idx2], candidate[idx1]
-        
-        candidate_makespan = calculate_makespan(decode_schedule(candidate, problem))
-        
-        # قبول الحل الجديد فقط إذا كان أفضل
-        if candidate_makespan < current_makespan:
-            current_best = candidate
-            current_makespan = candidate_makespan
-            
-    return current_best
+        cand = best.copy()
+        if random.random() < 0.5:
+            i, j = random.sample(range(n), 2)
+            if cand[i] == cand[j]:
+                continue
+            gene = cand.pop(i)
+            cand.insert(j, gene)
+        else:
+            i = random.randrange(n - 1)
+            if cand[i] == cand[i + 1]:
+                continue
+            cand[i], cand[i + 1] = cand[i + 1], cand[i]
 
-# ---------------------------------------------------------
-# التنفيذ الرئيسي لخوارزمية ميميتك (Main Solve Function)
-# ---------------------------------------------------------
+        ms = evaluator.makespan(cand)
+        if ms <= best_ms:
+            best, best_ms = cand, ms
+    return best
+
 
 def solve_memetic(
     problem,
     population_size=40,
     generations=100,
     mutation_rate=0.2,
-    ls_rate=0.25,      # معدل تطبيق البحث المحلي على العشيرة
-    ls_iterations=20   # عدد محاولات التحسين في كل بحث محلي
+    ls_rate=0.25,
+    ls_iterations=20,
+    seed=None,
 ):
-    """
-    الوظيفة الرئيسية لتشغيل الخوارزمية الميميتك.
-    
-    المعاملات:
-    - problem: هيكل المشكلة.
-    - population_size: حجم المجتمع السكاني.
-    - generations: عدد الأجيال.
-    - mutation_rate: احتمال حدوث طفرة.
-    - ls_rate: النسبة المئوية للأفراد الذين سيخضعون للبحث المحلي.
-    - ls_iterations: قوة البحث المحلي لكل فرد مختار.
-    """
+    if seed is not None:
+        random.seed(seed)
+
     start_time = time.perf_counter()
-    
-    # تهيئة العشيرة الأولية
-    population = initialize_population(problem, population_size)
-    
-    # تتبع أفضل حل تم العثور عليه
-    best_chrom = min(population, key=lambda c: calculate_makespan(decode_schedule(c, problem)))
-    best_makespan = calculate_makespan(decode_schedule(best_chrom, problem))
-    
-    for gen in range(generations):
-        new_population = []
-        
-        # النخبوية: الحفاظ على أفضل فرد من الجيل السابق
-        new_population.append(best_chrom.copy())
-        
+
+    jobs = normalize_jobs(problem)
+    num_jobs = len(jobs)
+    evaluator = Evaluator(jobs, count_machines(jobs))
+
+    population = initialize_population(jobs, population_size)
+    makespans = [evaluator.makespan(c) for c in population]
+
+    best_idx = min(range(len(population)), key=lambda i: makespans[i])
+    best_chrom = population[best_idx].copy()
+    best_makespan = makespans[best_idx]
+    history = []
+
+    for _ in range(generations):
+        new_population = [best_chrom.copy()]
+
         while len(new_population) < population_size:
-            # الاختيار والتهجين
-            p1 = selection(population, problem)
-            p2 = selection(population, problem)
-            child = crossover(p1, p2)
-            
-            # الطفرة
+            p1 = tournament_selection(population, makespans)
+            p2 = tournament_selection(population, makespans)
+            child = pox_crossover(p1, p2, num_jobs)
             child = mutation(child, mutation_rate)
-            
-            # خطوة البحث المحلي (Memetic Component)
             if random.random() < ls_rate:
-                child = local_search(child, problem, iterations=ls_iterations)
-                
+                child = local_search(child, evaluator, ls_iterations)
             new_population.append(child)
-            
+
         population = new_population
-        
-        # تحديث أفضل حل عالمي
-        current_best = min(population, key=lambda c: calculate_makespan(decode_schedule(c, problem)))
-        current_makespan = calculate_makespan(decode_schedule(current_best, problem))
-        
-        if current_makespan < best_makespan:
-            best_chrom = current_best.copy()
-            best_makespan = current_makespan
-            
+        makespans = [evaluator.makespan(c) for c in population]
+
+        gen_best = min(range(len(population)), key=lambda i: makespans[i])
+        if makespans[gen_best] < best_makespan:
+            best_makespan = makespans[gen_best]
+            best_chrom = population[gen_best].copy()
+        history.append(best_makespan)
+
     runtime = time.perf_counter() - start_time
-    
+    schedule, makespan = decode_schedule(best_chrom, jobs, evaluator.num_machines)
+
     return {
-        "schedule": decode_schedule(best_chrom, problem),
-        "makespan": best_makespan,
+        "schedule": schedule,
+        "makespan": makespan,
         "runtime": runtime,
-        "valid": True
+        "valid": validate_schedule(schedule, jobs),
+        "history": history,
+        "evaluations": evaluator.evaluations,
     }
 
-# ---------------------------------------------------------
-# اختبار صحة التنفيذ (Verification)
-# ---------------------------------------------------------
+
+FT06 = {
+    "name": "ft06",
+    "jobs": [
+        [(2, 1), (0, 3), (1, 6), (3, 7), (5, 3), (4, 6)],
+        [(1, 8), (2, 5), (4, 10), (5, 10), (0, 10), (3, 4)],
+        [(2, 5), (3, 4), (5, 8), (0, 9), (1, 1), (4, 7)],
+        [(1, 5), (0, 5), (2, 5), (3, 3), (4, 8), (5, 9)],
+        [(2, 9), (1, 3), (4, 5), (5, 4), (0, 3), (3, 1)],
+        [(1, 3), (3, 3), (5, 9), (0, 10), (4, 4), (2, 1)],
+    ],
+}
 
 if __name__ == "__main__":
-    print("Testing Memetic Algorithm Execution...")
-    
-    # تعريف حالة اختبار بسيطة (3 وظائف، 3 ماكينات)
-    test_instance = {
-        "name": "Verification Case 3x3",
-        "jobs": [
-            [[0, 3], [1, 2], [2, 2]],
-            [[0, 2], [2, 1], [1, 4]],
-            [[1, 4], [2, 3], [0, 1]]
-        ]
-    }
-    
-    # تشغيل الخوارزمية
-    result = solve_memetic(test_instance, population_size=20, generations=30)
-    
-    print(f"Algorithm finished successfully.")
-    print(f"Best Makespan found: {result['makespan']}")
-    print(f"Runtime: {result['runtime']:.4f} seconds")
-    print(f"Schedule length: {len(result['schedule'])} operations")
+    results = []
+    for seed in range(5):
+        r = solve_memetic(FT06, population_size=40, generations=100, seed=seed)
+        results.append(r)
+        print(f"seed={seed}  makespan={r['makespan']}  valid={r['valid']}  "
+              f"evals={r['evaluations']}  time={r['runtime']:.3f}s")
+    best = min(r["makespan"] for r in results)
+    avg = sum(r["makespan"] for r in results) / len(results)
+    print(f"best={best}  avg={avg:.1f}  (optimum = 55)")
